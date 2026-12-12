@@ -16,6 +16,8 @@ import { CopyButton } from '../copy'
 import type { UIMessage } from 'ai'
 import { useIsChatActive } from '@/hooks/use-is-chat-active'
 import ChatInactive from './chat-inactive'
+import { isCanvasStatistics, isStatisticsReport } from '@/types/chat'
+import { ReportPreview } from './report-preview'
 
 function FloatingChat() {
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -153,7 +155,11 @@ function FloatingChat() {
                       ) : hasMessages ? (
                         <div className="grow p-4 flex flex-col gap-2">
                           {messages.map((message: UIMessage) => (
-                            <ChatMessageComponent key={message.id} message={message} />
+                            <ChatMessageComponent
+                              key={message.id}
+                              message={message}
+                              chatId={currentChatId}
+                            />
                           ))}
                           <div ref={bottomRef} />
                         </div>
@@ -256,8 +262,19 @@ function getMessageText(message: UIMessage): string {
     .join('')
 }
 
-const ChatMessageComponent = ({ message }: { message: UIMessage }) => {
+const ChatMessageComponent = ({
+  message,
+  chatId
+}: {
+  message: UIMessage
+  chatId: string | null | undefined
+}) => {
   const content = getMessageText(message)
+  const part = message.parts.find((item) => item.type === 'data-report')
+  const draft = part && 'data' in part && isStatisticsReport(part.data) ? part.data : undefined
+  const receipt = message.parts.find((item) => item.type === 'data-statistics')
+  const counts =
+    receipt && 'data' in receipt && isCanvasStatistics(receipt.data) ? receipt.data : undefined
 
   if (message.role === 'assistant')
     return (
@@ -265,6 +282,14 @@ const ChatMessageComponent = ({ message }: { message: UIMessage }) => {
         <div className={cn('justify-start', 'flex w-full border rounded-lg')}>
           <div className={cn('w-full', 'p-3 rounded-xl max-w-full', 'flex flex-col')}>
             <MemoizedMarkdown id={message.id} content={content} />
+            {counts && (
+              <small className="text-muted-foreground">
+                Canvas query · {counts.nodes} nodes · {counts.relationships} relationships
+              </small>
+            )}
+            {draft && chatId && (
+              <ReportPreview chatId={chatId} messageId={message.id} draft={draft} />
+            )}
           </div>
         </div>
       </MessageContainer>

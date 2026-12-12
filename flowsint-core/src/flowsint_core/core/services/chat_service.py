@@ -12,10 +12,11 @@ from sqlalchemy.orm import Session
 
 from ..llm import ChatMessage as LLMChatMessage
 from ..llm import LLMProvider, MessageRole, create_llm_provider
-from ..models import Chat, ChatMessage
-from ..repositories import ChatRepository
+from ..models import Chat, ChatMessage, InvestigationUserRole
+from ..repositories import ChatRepository, InvestigationRepository
 from .base import BaseService
-from .exceptions import NotFoundError
+from .canvas_agent import AGENT_PROMPT, CanvasAgent
+from .exceptions import NotFoundError, PermissionDeniedError, ValidationError
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a CTI/OSINT investigator and you are trying to investigate on a "
@@ -35,9 +36,18 @@ class ChatService(BaseService):
         super().__init__(db, **kwargs)
         self._chat_repo = chat_repo
         self._vault_service = vault_service
+        self._investigation_repo = InvestigationRepository(db)
 
     def get_chats_for_user(self, user_id: UUID) -> List[Chat]:
         chats = self._chat_repo.get_by_owner(user_id)
+        allowed = {
+            item.investigation_id
+            for item in self.db.query(InvestigationUserRole).filter_by(user_id=user_id)
+            if self._can_user(item.roles, ["read"])
+        }
+        chats = [
+            c for c in chats if not c.investigation_id or c.investigation_id in allowed
+        ]
 
         for chat in chats:
             chat.messages.sort(key=lambda x: x.created_at)
@@ -45,6 +55,10 @@ class ChatService(BaseService):
         return chats
 
     def get_by_investigation(self, investigation_id: UUID, user_id: UUID) -> List[Chat]:
+        try:
+            self._check_permission(user_id, investigation_id, ["read"])
+        except PermissionDeniedError:
+            return []
         chats = self._chat_repo.get_by_investigation_and_owner(
             investigation_id, user_id
         )
@@ -59,6 +73,11 @@ class ChatService(BaseService):
         if not chat:
             raise NotFoundError("Chat not found")
 
+        if chat.investigation_id:
+            try:
+                self._check_permission(user_id, chat.investigation_id, ["read"])
+            except PermissionDeniedError:
+                raise NotFoundError("Chat not found") from None
         chat.messages.sort(key=lambda x: x.created_at)
         return chat
 
@@ -117,10 +136,17 @@ class ChatService(BaseService):
         self._refresh(user_message)
         return user_message
 
-    def add_bot_message(self, chat_id: UUID, content: str) -> ChatMessage:
+    def add_bot_message(
+        self,
+        chat_id: UUID,
+        content: str,
+        context: Optional[dict] = None,
+        message_id: Optional[UUID] = None,
+    ) -> ChatMessage:
         chat_message = ChatMessage(
-            id=uuid4(),
+            id=message_id or uuid4(),
             content=content,
+            context=context,
             chat_id=chat_id,
             is_bot=True,
             created_at=datetime.now(timezone.utc),
@@ -197,6 +223,55 @@ class ChatService(BaseService):
         vault_key = f"{provider_name.upper()}_API_KEY"
         api_key = self._vault_service.get_secret(owner_id, vault_key)
         return create_llm_provider(provider=provider_name, api_key=api_key)
+
+    async def stream_agent(
+        self,
+        agent: CanvasAgent,
+        llm_messages: List[LLMChatMessage],
+        provider: LLMProvider,
+    ) -> AsyncIterator[str]:
+        message_id = uuid4()
+        text_id = str(message_id)
+
+        def event(data: dict) -> str:
+            return f"data: {json.dumps(data)}\n\n"
+
+        yield event({"type": "start", "messageId": text_id})
+        messages = [{"role": "system", "content": AGENT_PROMPT}]
+        for message in llm_messages[1:]:
+            role = "user" if message.role == MessageRole.SYSTEM else message.role.value
+            messages.append({"role": role, "content": message.content})
+        try:
+            has_selection = any(
+                message.role == MessageRole.SYSTEM for message in llm_messages[1:]
+            )
+            text, metadata = await agent.answer(
+                provider, messages, has_selection=has_selection
+            )
+            agent.authorize()
+            self.add_bot_message(agent.chat.id, text, metadata, message_id)
+        except (PermissionDeniedError, NotFoundError):
+            yield event({"type": "error", "errorText": "Canvas permission denied."})
+        except ValidationError as exc:
+            yield event({"type": "error", "errorText": str(exc)})
+        except Exception:
+            self.db.rollback()
+            yield event(
+                {
+                    "type": "error",
+                    "errorText": "Canvas assistant could not complete this request.",
+                }
+            )
+        else:
+            yield event({"type": "text-start", "id": text_id})
+            yield event({"type": "text-delta", "id": text_id, "delta": text})
+            yield event({"type": "text-end", "id": text_id})
+            if metadata["kind"] == "statistics_report":
+                yield event({"type": "data-report", "data": metadata})
+            if metadata["kind"] == "canvas_statistics":
+                yield event({"type": "data-statistics", "data": metadata["statistics"]})
+            yield event({"type": "finish"})
+        yield "data: [DONE]\n\n"
 
     async def stream_response(
         self,

@@ -5,15 +5,15 @@ import { toast } from 'sonner'
 import { chatCRUDService } from '@/api/chat-service'
 import { createChatTransport } from '@/api/chat-transport'
 import { useChatState } from '@/stores/use-chat-store'
-import { useParams } from '@tanstack/react-router'
+import { useChatLocation } from './use-chat-location'
 import { queryKeys } from '@/api/query-keys'
-import { toUIMessage } from '@/types/chat'
+import { reconcileChatHistory } from '@/types/chat'
 
 export const useChat = () => {
   const currentChatId = useChatState((s) => s.currentChatId)
   const setCurrentChatId = useChatState((s) => s.setCurrentChatId)
   const deleteChat = useChatState((s) => s.deleteChat)
-  const { investigationId } = useParams({ strict: false })
+  const { investigationId, sketchId } = useChatLocation()
   const queryClient = useQueryClient()
 
   const transport = useMemo(
@@ -21,10 +21,12 @@ export const useChat = () => {
     [currentChatId]
   )
 
-  // Fetch current chat data with messages
-  const { data: currentChat, isLoading: isLoadingChat } = useQuery({
+  const detailQuery = {
     queryKey: queryKeys.chats.detail(currentChatId!),
-    queryFn: () => chatCRUDService.getById(currentChatId!),
+    queryFn: () => chatCRUDService.getById(currentChatId!)
+  }
+  const { data: currentChat, isLoading: isLoadingChat } = useQuery({
+    ...detailQuery,
     enabled: !!currentChatId,
     refetchOnWindowFocus: false
   })
@@ -33,9 +35,11 @@ export const useChat = () => {
   const { messages, status, sendMessage, stop, setMessages } = useAIChat({
     id: currentChatId ?? undefined,
     transport,
-    onFinish: () => {
+    onFinish: async () => {
       if (currentChatId) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.chats.detail(currentChatId) })
+        const detail = { queryKey: queryKeys.chats.detail(currentChatId), exact: true }
+        await queryClient.cancelQueries(detail)
+        await queryClient.invalidateQueries(detail)
       }
     },
     onError: (error) => {
@@ -56,10 +60,10 @@ export const useChat = () => {
   }, [currentChatId, setMessages])
 
   useEffect(() => {
-    if (currentChat?.messages?.length) {
-      setMessages(currentChat.messages.map(toUIMessage))
+    if (currentChat?.messages?.length && status !== 'submitted' && status !== 'streaming') {
+      setMessages((live) => reconcileChatHistory(live, currentChat.messages))
     }
-  }, [currentChat, setMessages])
+  }, [currentChat, status, setMessages])
 
   // Mutation to create a new chat
   const createChatMutation = useMutation({
@@ -71,9 +75,8 @@ export const useChat = () => {
       }
       return await chatCRUDService.create(JSON.stringify(chatData))
     },
-    onSuccess: (data) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.chats.list })
-      setCurrentChatId(data.id)
       toast.success('New chat created successfully!')
     },
     onError: (error) => {
@@ -108,10 +111,20 @@ export const useChat = () => {
       return
     }
 
-    const bodyOptions = context?.length ? { body: { context } } : undefined
+    const body = { context, sketch_id: sketchId }
+    let conversation = currentChat
+    if (currentChatId && sketchId && !conversation) {
+      try {
+        conversation = await queryClient.ensureQueryData(detailQuery)
+      } catch {
+        toast.error('Could not load the conversation. Please try again.')
+        return
+      }
+      if (useChatState.getState().currentChatId !== currentChatId) return
+    }
 
     // Auto-create chat if none exists
-    if (!currentChatId) {
+    if (!currentChatId || (sketchId && conversation?.investigation_id !== investigationId)) {
       const chatTitle = 'New Chat'
 
       try {
@@ -122,26 +135,32 @@ export const useChat = () => {
         if (!newChat?.id) return
         // sendMessage will fire once transport updates via the new currentChatId
         // but we need to wait for the next render, so we queue the send
-        queuedMessageRef.current = { text, context }
+        queuedMessageRef.current = { text, body, chatId: newChat.id }
+        setCurrentChatId(newChat.id)
       } catch (error) {
         console.error('Failed to create chat:', error)
       }
       return
     }
 
-    sendMessage({ role: 'user', parts: [{ type: 'text', text }] }, bodyOptions)
+    sendMessage({ role: 'user', parts: [{ type: 'text', text }] }, { body })
   }
 
   // Handle queued message after chat creation
-  const queuedMessageRef = useRef<{ text: string; context?: string[] } | null>(null)
+  const queuedMessageRef = useRef<{
+    text: string
+    body: { context?: string[]; sketch_id?: string }
+    chatId: string
+  } | null>(null)
   useEffect(() => {
-    if (queuedMessageRef.current && currentChatId && transport) {
-      const { text, context } = queuedMessageRef.current
+    if (
+      queuedMessageRef.current &&
+      currentChatId === queuedMessageRef.current.chatId &&
+      transport
+    ) {
+      const { text, body } = queuedMessageRef.current
       queuedMessageRef.current = null
-      const bodyOptions = context?.length ? { body: { context } } : undefined
-      setTimeout(() => {
-        sendMessage({ role: 'user', parts: [{ type: 'text', text }] }, bodyOptions)
-      }, 50)
+      sendMessage({ role: 'user', parts: [{ type: 'text', text }] }, { body })
     }
   }, [currentChatId, transport, sendMessage])
 
@@ -149,10 +168,11 @@ export const useChat = () => {
     const chatTitle = title || 'New Chat #' + (Math.floor(Math.random() * 900) + 1000)
 
     try {
-      await createChatMutation.mutateAsync({
+      const newChat = await createChatMutation.mutateAsync({
         title: chatTitle,
         description: 'Chat created from analysis'
       })
+      setCurrentChatId(newChat.id)
     } catch (error) {
       console.error('Failed to create new chat:', error)
     }

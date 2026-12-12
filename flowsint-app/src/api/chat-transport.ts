@@ -20,8 +20,13 @@ export function createChatTransport(chatId: string) {
           .join('') ?? ''
 
       const context = (body as Record<string, unknown> | undefined)?.context
+      const sketchId = (body as Record<string, unknown> | undefined)?.sketch_id
       return {
-        body: { prompt, ...(context ? { context } : {}) }
+        body: {
+          prompt,
+          ...(context ? { context } : {}),
+          ...(sketchId ? { sketch_id: sketchId } : {})
+        }
       }
     }
   })

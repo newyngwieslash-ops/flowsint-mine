@@ -1,4 +1,4 @@
-from typing import AsyncIterator, List
+from typing import Any, AsyncIterator, List
 
 from ..types import ChatMessage, MessageRole
 
@@ -45,3 +45,17 @@ class MistralProvider:
         )
 
         return response.choices[0].message.content
+
+    async def tool_turn(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        response = await self._client.chat.complete_async(
+            model=self._model,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto" if messages[-1]["role"] == "tool" else "any",
+            parallel_tool_calls=False,
+        )
+        return response.choices[0].message.model_dump(
+            mode="json", include={"role", "content", "tool_calls"}, exclude_none=True
+        )

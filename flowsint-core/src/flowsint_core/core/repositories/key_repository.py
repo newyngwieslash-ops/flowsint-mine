@@ -1,5 +1,6 @@
 """Repository for Key model."""
 
+import os
 from typing import List, Optional
 from uuid import UUID
 
@@ -7,8 +8,6 @@ from sqlalchemy import exists
 
 from ..models import Key
 from .base import BaseRepository
-
-CHAT_KEY_NAMES = ["MISTRAL_API_KEY"]
 
 
 class KeyRepository(BaseRepository[Key]):
@@ -33,6 +32,7 @@ class KeyRepository(BaseRepository[Key]):
         )
 
     def chat_key_exist(self, owner_id: UUID) -> bool:
+        name = f"{os.environ.get('LLM_PROVIDER', 'mistral').upper()}_API_KEY"
         return self._db.query(
-            exists().where(Key.owner_id == owner_id, Key.name.in_(CHAT_KEY_NAMES))
+            exists().where(Key.owner_id == owner_id, Key.name == name)
         ).scalar()
